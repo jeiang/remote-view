@@ -24,6 +24,10 @@
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram $out/bin/remote-view --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg-headless ]}
+          '';
           meta.mainProgram = "remote-view";
         };
       });
@@ -44,6 +48,7 @@
               pkgs.binaryen
               pkgs.dart-sass
               pkgs.pkg-config
+              pkgs.ffmpeg-headless
             ];
           };
         });

@@ -28,7 +28,7 @@ async fn requests_are_limited_to_the_share() {
     let root = root.canonicalize().unwrap();
 
     fs::create_dir(root.join(".hidden")).unwrap();
-    fs::write(root.join(".hidden").join("file.txt"), "hidden fixture").unwrap();
+    fs::write(root.join(".hidden").join("file.png"), "hidden fixture").unwrap();
     fs::write(root.join("public.txt"), "shared fixture").unwrap();
     let outside = fixture.0.join("outside.txt");
     fs::write(&outside, "outside fixture").unwrap();
@@ -42,6 +42,7 @@ async fn requests_are_limited_to_the_share() {
             .with_state(Arc::new(App {
                 root: root.clone(),
                 include_hidden,
+                thumbnails: Thumbnails::default(),
             }))
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
     };
@@ -56,18 +57,22 @@ async fn requests_are_limited_to_the_share() {
     }
 
     for uri in [
-        "/.hidden/file.txt",
-        "/hidden-link/file.txt",
+        "/.hidden/file.png",
+        "/.hidden/file.png?view",
+        "/hidden-link/file.png?thumb",
         "/outside-link.txt",
     ] {
-        assert_eq!(get(false, uri).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(false, uri).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
     assert_eq!(
         get(false, "/public-link.txt").await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
-        get(true, "/.hidden/file.txt").await.unwrap().status(),
+        get(true, "/.hidden/file.png").await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(

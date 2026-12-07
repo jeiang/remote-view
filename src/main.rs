@@ -6,7 +6,7 @@ use std::{
 
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     Router,
 };
@@ -14,6 +14,9 @@ use clap::Parser;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
+
+mod thumbnails;
+use thumbnails::Thumbnails;
 
 /// Serve a directory over HTTP with image/video/audio preview.
 #[derive(Parser)]
@@ -97,6 +100,7 @@ fn segments(uri_path: &str) -> Option<Vec<String>> {
 struct App {
     root: PathBuf,
     include_hidden: bool,
+    thumbnails: Thumbnails,
 }
 
 impl App {
@@ -163,7 +167,7 @@ header .sp{flex:1}
 .card{background:#1b1b1b;border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
 .card:hover{background:#262626}
 .thumb{height:140px;display:flex;align-items:center;justify-content:center;font-size:48px;background:#0c0c0c}
-.thumb img,.thumb video{width:100%;height:100%;object-fit:cover}
+.thumb img{width:100%;height:100%;object-fit:cover}
 .name{padding:.5em .7em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 header button{background:#262626;color:#ddd;border:1px solid #333;border-radius:6px;padding:.3em .7em;cursor:pointer;font:inherit}
 .grid.list{grid-template-columns:1fr;gap:0;padding:0}
@@ -207,10 +211,9 @@ fn render_dir(segs: &[String], entries: &[Entry]) -> Html<String> {
             (format!("{raw}/"), "📁".to_string())
         } else {
             match e.kind {
-                Kind::Image => (format!("{raw}?view"), format!("<img loading=lazy src=\"{raw}\">")),
-                Kind::Video => (
+                Kind::Image | Kind::Video => (
                     format!("{raw}?view"),
-                    format!("<video preload=metadata muted src=\"{raw}#t=0.1\"></video>"),
+                    format!("<img loading=lazy alt=\"\" src=\"{raw}?thumb\">"),
                 ),
                 Kind::Audio => (format!("{raw}?view"), "🎵".into()),
                 Kind::Other => (raw, "📄".into()),
@@ -277,14 +280,47 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    if path.is_dir() {
+    let Ok(metadata) = path.metadata() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if metadata.is_dir() {
         return match app.list_dir(&path) {
             Ok(e) => render_dir(&segs, &e).into_response(),
             Err(_) => StatusCode::FORBIDDEN.into_response(),
         };
     }
-    if !path.is_file() {
+    if !metadata.is_file() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if req.uri().query() == Some("thumb") && matches!(*req.method(), Method::GET | Method::HEAD) {
+        let kind = kind_of(&requested);
+        if !matches!(kind, Kind::Image | Kind::Video) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Some(jpeg) = app
+            .thumbnails
+            .get(&path, &metadata, kind == Kind::Video)
+            .await
+        {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                jpeg,
+            )
+                .into_response();
+        }
+        if kind == Kind::Video {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/svg+xml"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M9 7l8 5-8 5z"/></svg>"#,
+            )
+                .into_response();
+        }
     }
     let wants_view = req
         .uri()
@@ -348,6 +384,7 @@ async fn main() {
     let app = Router::new().fallback(handle).with_state(Arc::new(App {
         root,
         include_hidden: args.include_hidden,
+        thumbnails: Thumbnails::default(),
     }));
     axum::serve(listener, app).await.unwrap();
 }
