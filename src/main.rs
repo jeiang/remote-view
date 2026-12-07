@@ -6,7 +6,7 @@ use std::{
 
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     Router,
 };
@@ -15,18 +15,23 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+mod thumbnails;
+use thumbnails::Thumbnails;
+
 /// Serve a directory over HTTP with image/video/audio preview.
 #[derive(Parser)]
 struct Args {
-    /// Directory to serve.
-    #[arg(default_value = ".")]
-    dir: PathBuf,
-    /// Address to bind.
-    #[arg(short, long, default_value = "127.0.0.1")]
+    /// Directory to serve (defaults to the current directory).
+    dir: Option<PathBuf>,
+    /// Address to bind. Use 127.0.0.1 for local-only access.
+    #[arg(short, long, default_value = "0.0.0.0")]
     bind: String,
     /// Port to listen on.
     #[arg(short, long, default_value_t = 8080)]
     port: u16,
+    /// List and serve dotfiles and dot-directories.
+    #[arg(long)]
+    include_hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,20 +97,63 @@ fn segments(uri_path: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
-    let mut v: Vec<Entry> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let is_dir = e.path().is_dir(); // follows symlinks
-            let kind = if is_dir { Kind::Other } else { kind_of(Path::new(&name)) };
-            Entry { name, is_dir, kind }
-        })
-        .collect();
-    v.sort_by(|a, b| {
-        b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(v)
+struct App {
+    root: PathBuf,
+    include_hidden: bool,
+    thumbnails: Thumbnails,
+}
+
+impl App {
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let hidden = |relative: &Path| {
+            relative.components().any(|c| {
+                matches!(c, Component::Normal(name) if name.as_encoded_bytes().starts_with(b"."))
+            })
+        };
+        if !self.include_hidden && hidden(path.strip_prefix(&self.root).ok()?) {
+            return None;
+        }
+        let resolved = path.canonicalize().ok()?;
+        let relative = resolved.strip_prefix(&self.root).ok()?;
+        (self.include_hidden || !hidden(relative)).then_some(resolved)
+    }
+
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<Entry>> {
+        let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().into_string().ok()?;
+                if !self.include_hidden && name.starts_with('.') {
+                    return None;
+                }
+                let ty = e.file_type().ok()?;
+                let ty = if ty.is_symlink() {
+                    self.resolve(&e.path())?.metadata().ok()?.file_type()
+                } else {
+                    ty
+                };
+                if !ty.is_dir() && !ty.is_file() {
+                    return None;
+                }
+                let kind = if ty.is_dir() {
+                    Kind::Other
+                } else {
+                    kind_of(Path::new(&name))
+                };
+                Some(Entry {
+                    name,
+                    is_dir: ty.is_dir(),
+                    kind,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
 }
 
 const CSS: &str = "
@@ -119,7 +167,7 @@ header .sp{flex:1}
 .card{background:#1b1b1b;border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
 .card:hover{background:#262626}
 .thumb{height:140px;display:flex;align-items:center;justify-content:center;font-size:48px;background:#0c0c0c}
-.thumb img,.thumb video{width:100%;height:100%;object-fit:cover}
+.thumb img{width:100%;height:100%;object-fit:cover}
 .name{padding:.5em .7em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 header button{background:#262626;color:#ddd;border:1px solid #333;border-radius:6px;padding:.3em .7em;cursor:pointer;font:inherit}
 .grid.list{grid-template-columns:1fr;gap:0;padding:0}
@@ -163,10 +211,9 @@ fn render_dir(segs: &[String], entries: &[Entry]) -> Html<String> {
             (format!("{raw}/"), "📁".to_string())
         } else {
             match e.kind {
-                Kind::Image => (format!("{raw}?view"), format!("<img loading=lazy src=\"{raw}\">")),
-                Kind::Video => (
+                Kind::Image | Kind::Video => (
                     format!("{raw}?view"),
-                    format!("<video preload=metadata muted src=\"{raw}#t=0.1\"></video>"),
+                    format!("<img loading=lazy alt=\"\" src=\"{raw}?thumb\">"),
                 ),
                 Kind::Audio => (format!("{raw}?view"), "🎵".into()),
                 Kind::Other => (raw, "📄".into()),
@@ -223,32 +270,74 @@ fn render_viewer(segs: &[String], siblings: &[Entry]) -> Html<String> {
     page(name, &b)
 }
 
-async fn handle(State(root): State<Arc<PathBuf>>, req: Request) -> Response {
+async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let Some(segs) = segments(req.uri().path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut path = (*root).clone();
-    path.extend(&segs);
+    let mut requested = app.root.clone();
+    requested.extend(&segs);
+    let Some(path) = app.resolve(&requested) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
 
-    if path.is_dir() {
-        return match list_dir(&path) {
+    let Ok(metadata) = path.metadata() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if metadata.is_dir() {
+        return match app.list_dir(&path) {
             Ok(e) => render_dir(&segs, &e).into_response(),
             Err(_) => StatusCode::FORBIDDEN.into_response(),
         };
     }
-    if !path.is_file() {
+    if !metadata.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let wants_view = req.uri().query().is_some_and(|q| q.split('&').any(|p| p == "view"));
+    if req.uri().query() == Some("thumb") && matches!(*req.method(), Method::GET | Method::HEAD) {
+        let kind = kind_of(&requested);
+        if !matches!(kind, Kind::Image | Kind::Video) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Some(jpeg) = app
+            .thumbnails
+            .get(&path, &metadata, kind == Kind::Video)
+            .await
+        {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                jpeg,
+            )
+                .into_response();
+        }
+        if kind == Kind::Video {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/svg+xml"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M9 7l8 5-8 5z"/></svg>"#,
+            )
+                .into_response();
+        }
+    }
+    let wants_view = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "view"));
     if wants_view {
-        let parent = path.parent().unwrap_or(&root);
-        return match list_dir(parent) {
+        let Some(parent) = requested.parent().and_then(|parent| app.resolve(parent)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return match app.list_dir(&parent) {
             Ok(e) => render_viewer(&segs, &e).into_response(),
             Err(_) => StatusCode::FORBIDDEN.into_response(),
         };
     }
     // ServeFile handles Range requests (video seeking), content-type and caching headers.
-    match ServeFile::new(path).oneshot(req).await {
+    let mime = mime_guess::from_path(requested).first_or_octet_stream();
+    match ServeFile::new_with_mime(path, &mime).oneshot(req).await {
         Ok(r) => r.into_response(),
         Err(e) => match e {},
     }
@@ -257,20 +346,48 @@ async fn handle(State(root): State<Arc<PathBuf>>, req: Request) -> Response {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let root = std::fs::canonicalize(&args.dir).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", args.dir.display());
+    let dir = args.dir.as_deref().unwrap_or(Path::new("."));
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", dir.display());
         std::process::exit(1)
     });
     if !root.is_dir() {
         eprintln!("{}: not a directory", root.display());
         std::process::exit(1)
     }
-    let app = Router::new().fallback(handle).with_state(Arc::new(root.clone()));
     let addr = format!("{}:{}", args.bind, args.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
-        eprintln!("bind {addr}: {e}");
-        std::process::exit(1)
-    });
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("bind {addr}: {e}");
+            std::process::exit(1)
+        });
+    let addr = listener.local_addr().unwrap();
+    if !addr.ip().is_loopback() {
+        let scope = if addr.ip().is_unspecified() {
+            "all interfaces"
+        } else {
+            "a non-loopback interface"
+        };
+        eprintln!(
+            "warning: listening on {scope} at {addr} without authentication. \
+             Anyone who can connect can read shared files. Use --bind 127.0.0.1 for local-only access."
+        );
+    }
+    if args.dir.is_none() {
+        eprintln!(
+            "warning: no directory specified; sharing the current directory ({})",
+            root.display()
+        );
+    }
     println!("serving {} on http://{addr}", root.display());
+    let app = Router::new().fallback(handle).with_state(Arc::new(App {
+        root,
+        include_hidden: args.include_hidden,
+        thumbnails: Thumbnails::default(),
+    }));
     axum::serve(listener, app).await.unwrap();
 }
+
+#[cfg(all(test, unix))]
+mod tests;
